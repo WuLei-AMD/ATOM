@@ -4,9 +4,15 @@
 # Copyright (c) 2026 ATOM Project Contributors
 
 # 统一 DAPO 启动：MODE=bf16|fp8|atomfp8|atombf16, TRAIN_FP8=0|1, STEPS=N。路径取容器内 $RL_ROOT/$DATA_ROOT。
+# ATOMRL_CONSISTENT=1：训推 logprob 逐位一致，适用于 MODE=atombf16 和 MODE=atomfp8 TRAIN_FP8=1。
 set -uo pipefail
 : "${RL_ROOT:?}"; : "${DATA_ROOT:?}"
 MODE="${MODE:-bf16}"; TRAIN_FP8="${TRAIN_FP8:-0}"; STEPS="${STEPS:-1000}"
+export ATOMRL_CONSISTENT="${ATOMRL_CONSISTENT:-0}"
+case "$ATOMRL_CONSISTENT:$MODE:$TRAIN_FP8" in
+  0:*|1:atombf16:*|1:atom_bf16:*|1:atomfp8:1|1:atom_fp8:1) ;;
+  *) echo "ATOMRL_CONSISTENT=1 needs MODE=atombf16, or MODE=atomfp8 with TRAIN_FP8=1" >&2; exit 1 ;;
+esac
 MODEL_PATH="${MODEL_PATH:-$DATA_ROOT/models/Qwen3-8B-Base}"
 TRAIN_FILE="${TRAIN_FILE:-$DATA_ROOT/data_cached/qwen3-8b-maxprompt1024/dapo-math-17k.filtered.parquet}"
 VAL_FILE="${VAL_FILE:-$DATA_ROOT/data_cached/qwen3-8b-maxprompt1024/aime-2024.filtered.parquet}"
@@ -143,10 +149,43 @@ if [ "$MODE" = "atomfp8" ] || [ "$MODE" = "atom_fp8" ] || \
   fi
   # no-eager level=3 正式方案：enforce_eager=false + compilation_config.level=3 + sleep2
   # （sleep_mode 训练前释放 rollout KV/weights/CUDA graph，避免 backward OOM）。
+  ATOM_EAGER=false ATOM_LEVEL=3
+  if [ "$ATOMRL_CONSISTENT" = "1" ]; then
+    # Trainer and rollout must resolve every BF16 linear (and the FP8 arm's
+    # lm_head) to the same tuned kernel; this table is keyed for the image's aiter.
+    export AITER_CONFIG_GEMM_BF16="${AITER_CONFIG_GEMM_BF16:-$ATOMRL_DIR/configs/qwen3_8b_bf16_tuned_gemm.aiter-2037a77.csv}"
+    # ATOM blanks the padded lm_head tail before log_softmax; training masks the
+    # same columns (the tokenizer's real vocabulary size).
+    if [ -z "${ATOMRL_TRAIN_VOCAB_MASK:-}" ] && [ -d "$MODEL_PATH" ]; then
+      _vocab_mask="$(PYTHONPATH="$USER_PYTHONPATH" python3 - "$MODEL_PATH" <<'PY_EOF' || true
+import sys
+from transformers import AutoTokenizer
+print(len(AutoTokenizer.from_pretrained(sys.argv[1], trust_remote_code=True)))
+PY_EOF
+)"
+      if [[ "$_vocab_mask" =~ ^[0-9]+$ ]]; then
+        export ATOMRL_TRAIN_VOCAB_MASK="$_vocab_mask"
+      fi
+    fi
+    if [ "$ATOM_BF16" = "1" ]; then
+      export ATOMRL_ALIGN_SPLIT_KEYS="${ATOMRL_ALIGN_SPLIT_KEYS:-1024}"
+    else
+      # Rollout and the trainer's FP8 linears run the same CK blockscale
+      # bpreshuffle kernels from one table; decode uses fixed index buffers.
+      export ATOMRL_ALIGN_STATIC_DECODE="${ATOMRL_ALIGN_STATIC_DECODE:-1}"
+      export ATOMRL_ALIGN_SPLIT_KEYS="${ATOMRL_ALIGN_SPLIT_KEYS:-512}"
+      export ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE=1 ATOM_USE_TRITON_GEMM=0
+      export AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_BPRESHUFFLE="${AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_BPRESHUFFLE:-$ATOMRL_DIR/atomrl/lumen/ops/gemm/configs/fp8_dense_bpreshuffle_gfx950.csv}"
+    fi
+    # Decode K/V gather addresses change every step: CUDA graphs need the
+    # static decode buffers, otherwise rollout runs eager.
+    ATOM_LEVEL=0
+    [ "${ATOMRL_ALIGN_STATIC_DECODE:-0}" = "1" ] || ATOM_EAGER=true
+  fi
   EXTRA_ARGS+=(
-    policy.generation.vllm_cfg.enforce_eager=false
-    policy.generation.atom_cfg.engine_kwargs.enforce_eager=false
-    policy.generation.atom_cfg.engine_kwargs.compilation_config.level=3
+    policy.generation.vllm_cfg.enforce_eager=$ATOM_EAGER
+    policy.generation.atom_cfg.engine_kwargs.enforce_eager=$ATOM_EAGER
+    policy.generation.atom_cfg.engine_kwargs.compilation_config.level=$ATOM_LEVEL
     policy.generation.vllm_cfg.enable_sleep_mode=true
     policy.generation.vllm_cfg.sleep_level=2
   )
@@ -183,7 +222,7 @@ if [ "${ENABLE_MORI:-false}" = "true" ] || [ "${ENABLE_MORI:-0}" = "1" ]; then
 fi
 
 echo "$LOG" > /tmp/run_dapo_log.txt
-echo "=== MODE=$MODE TRAIN_FP8=$TRAIN_FP8 STEPS=$STEPS  CONFIG=$CONFIG  LOG=$LOG ==="
+echo "=== MODE=$MODE TRAIN_FP8=$TRAIN_FP8 ATOMRL_CONSISTENT=$ATOMRL_CONSISTENT STEPS=$STEPS  CONFIG=$CONFIG  LOG=$LOG ==="
 
 # Multi-node: one Ray cluster across the nodes, started from this script so
 # every raylet -- and so every Ray worker -- carries the environment set above.
