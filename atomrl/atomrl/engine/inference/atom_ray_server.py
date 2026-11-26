@@ -19,6 +19,7 @@ import os
 import socket
 import sys
 import time
+from contextlib import AbstractContextManager, nullcontext
 from multiprocessing import shared_memory
 from typing import Any
 from uuid import uuid4
@@ -37,6 +38,23 @@ logger = logging.getLogger(__name__)
 # driver process (where the root logger is already configured) from
 # printing everything twice.
 logger.setLevel(os.getenv("ATOMRL_LOGGING_LEVEL", "INFO"))
+
+
+def _weight_sync_session(core_mgr: Any) -> AbstractContextManager[None]:
+    """One sync id for every bucket, when this ATOM provides the session.
+
+    A current ATOM rejects a non-final weight bucket outside
+    ``weight_sync_session``, because another sender could commit the tail of
+    this update as its own. The ATOM pinned in the release image accepts each
+    bucket as its own sync and has no such method, so this falls back to
+    ``nullcontext``. The lookup runs once per weight update, off the decode path.
+    """
+    session = getattr(core_mgr, "weight_sync_session", None)
+    if session is None:
+        return nullcontext()
+    return session()
+
+
 if not logger.handlers and not logging.getLogger().handlers:
     _h = logging.StreamHandler(sys.stderr)
     _h.setFormatter(
@@ -470,7 +488,7 @@ class ATOMRayServer:
             raise RuntimeError(
                 "ATOMRayServer.launch() must be called before weight sync."
             )
-        with self.engine.weight_sync_session():
+        with _weight_sync_session(self.engine.core_mgr):
             if use_shm:
                 self._update_weights_from_shm_sync(version)
             else:
@@ -984,6 +1002,12 @@ class ATOMRayServer:
         return True
 
 
+def _alignment_startup_dir() -> str:
+    """Directory whose ``sitecustomize`` installs the train-inference alignment hooks."""
+    engine_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(engine_dir, "alignment", "startup")
+
+
 class ATOMReplicaManager:
     """Driver-side controller for colocated ATOM rollout actors."""
 
@@ -1064,12 +1088,39 @@ class ATOMReplicaManager:
             }
             if dynamo_required:
                 env_vars["TORCHDYNAMO_DISABLE"] = "0"
+            if os.environ.get("ATOMRL_CONSISTENT", "0") == "1":
+                # The alignment hooks install at interpreter start, in the Ray actor
+                # and in each EngineCore it spawns, before ATOM imports its
+                # attention and scheduler modules.
+                startup_dir = _alignment_startup_dir()
+                existing = os.environ.get("PYTHONPATH", "")
+                env_vars["PYTHONPATH"] = (
+                    startup_dir + os.pathsep + existing if existing else startup_dir
+                )
             for key in (
                 "ATOMRL_ATOM_CHECK_ALIGNMENT",
+                "ATOMRL_STABLE_GEMM",
+                "ATOMRL_GEMM_FIXED_M",
+                "ATOMRL_PREFILL_DECODE_ATTN",
+                "ATOMRL_ALIGN_DECODE",
+                "ATOMRL_ALIGN_SYNC_OUTPUT",
+                "ATOMRL_ALIGN_CONTIG_KV",
+                "ATOMRL_ALIGN_CONTIG_KV_CAPACITY",
+                "ATOMRL_ALIGN_BATCHED_DECODE",
+                "ATOMRL_ALIGN_BATCHED_CHECK",
+                "ATOMRL_ALIGN_STATIC_DECODE",
+                "ATOMRL_ALIGN_STATIC_ROWS",
+                "ATOMRL_ALIGN_POOL_SLOTS",
+                "ATOMRL_ALIGN_SPLIT_KEYS",
+                "ATOMRL_ALIGN_FUSE_O_QUANT",
                 "ATOM_ISOLATE_TORCH_COMPILE_CACHE",
                 "ATOM_LOG_LEVEL",
                 "ATOM_USE_TORCH_RMSNORM",
                 "ATOM_FORCE_ATTN_TRITON",
+                "ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE",
+                "ATOM_USE_TRITON_GEMM",
+                "AITER_CONFIG_GEMM_BF16",
+                "AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_BPRESHUFFLE",
                 "VERL_ATOM_AGENT_LOG",
                 "VERL_MEMORY_AGENT_LOG",
             ):

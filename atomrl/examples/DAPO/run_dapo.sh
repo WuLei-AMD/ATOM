@@ -4,9 +4,22 @@
 # Copyright (c) 2026 ATOM Project Contributors
 
 # 统一 DAPO 启动：MODE=bf16|fp8|atomfp8|atombf16, TRAIN_FP8=0|1, STEPS=N。路径取容器内 $RL_ROOT/$DATA_ROOT。
+# 训推一致性与精度分开：MODE 选引擎和数值格式，ATOMRL_CONSISTENT=1 才打开对齐。
+# 例：MODE=atombf16 ATOMRL_CONSISTENT=1 bash examples/DAPO/run_dapo.sh
 set -uo pipefail
 : "${RL_ROOT:?}"; : "${DATA_ROOT:?}"
 MODE="${MODE:-bf16}"; TRAIN_FP8="${TRAIN_FP8:-0}"; STEPS="${STEPS:-1000}"
+ATOMRL_CONSISTENT="${ATOMRL_CONSISTENT:-0}"
+export ATOMRL_CONSISTENT
+if [ "$ATOMRL_CONSISTENT" = "1" ]; then
+  case "$MODE" in
+    atomfp8|atom_fp8|atombf16|atom_bf16) ;;
+    *)
+      echo "ATOMRL_CONSISTENT=1 applies to ATOM modes (atombf16, atomfp8); MODE=$MODE has no consistent path" >&2
+      exit 1
+      ;;
+  esac
+fi
 MODEL_PATH="${MODEL_PATH:-$DATA_ROOT/models/Qwen3-8B-Base}"
 TRAIN_FILE="${TRAIN_FILE:-$DATA_ROOT/data_cached/qwen3-8b-maxprompt1024/dapo-math-17k.filtered.parquet}"
 VAL_FILE="${VAL_FILE:-$DATA_ROOT/data_cached/qwen3-8b-maxprompt1024/aime-2024.filtered.parquet}"
@@ -107,6 +120,56 @@ if [ "$MODE" = "atomfp8" ] || [ "$MODE" = "atom_fp8" ] || \
   # 这条路径本身，不属于某几个例子编号——手工调 run_dapo.sh 的人同样漏不掉。
   # ATOM 自己的修复进入所钉的 commit 后即可删除。
   export ATOM_FORCE_ATTN_TRITON="${ATOM_FORCE_ATTN_TRITON:-1}"
+  if [ "$ATOMRL_CONSISTENT" = "1" ]; then
+    # Same alignment for every ATOM precision. Decode, prefill, and the packed
+    # trainer use aiter RoPE and the q_len=1 arithmetic of the varlen kernel,
+    # with keys past the split size cut into blocks the same way on every side,
+    # so the loss sees the decode logprob. Quantization stays with MODE. Prefill
+    # rescore stays off: it would replace those decode scores with a second
+    # prefill and hide a real train/decode gap. Output stays deferred
+    # (SYNC_OUTPUT=0); the logprob copy is kept safe by record_stream.
+    export LUMEN_ATOM_OPS="${LUMEN_ATOM_OPS:-rmsnorm,residual_rmsnorm,qkv,rope,varlen_attn,gate_up}"
+    export ATOMRL_STABLE_GEMM="${ATOMRL_STABLE_GEMM:-1}"
+    export ATOMRL_ALIGN_DECODE="${ATOMRL_ALIGN_DECODE:-1}"
+    export ATOMRL_ALIGN_SYNC_OUTPUT="${ATOMRL_ALIGN_SYNC_OUTPUT:-0}"
+    export ATOMRL_ALIGN_CONTIG_KV="${ATOMRL_ALIGN_CONTIG_KV:-1}"
+    export ATOMRL_ALIGN_BATCHED_DECODE="${ATOMRL_ALIGN_BATCHED_DECODE:-1}"
+    export ATOMRL_ALIGN_POOL_SLOTS="${ATOMRL_ALIGN_POOL_SLOTS:-32}"
+    export ATOMRL_PREFILL_DECODE_ATTN="${ATOMRL_PREFILL_DECODE_ATTN:-1}"
+    export ATOMRL_ROWWISE_TRAIN_ATTN="${ATOMRL_ROWWISE_TRAIN_ATTN:-1}"
+    # ATOM blanks the padded lm_head tail before log_softmax. Training has to
+    # use the same denominator or every rollout score sits above the actor.
+    if [ -z "${ATOMRL_TRAIN_VOCAB_MASK:-}" ] && [ -d "$MODEL_PATH" ]; then
+      _vocab_mask="$(PYTHONPATH="$USER_PYTHONPATH" python3 - "$MODEL_PATH" <<'PY' || true
+import sys
+from transformers import AutoTokenizer
+print(len(AutoTokenizer.from_pretrained(sys.argv[1], trust_remote_code=True)))
+PY
+)"
+      if [[ "$_vocab_mask" =~ ^[0-9]+$ ]]; then
+        export ATOMRL_TRAIN_VOCAB_MASK="$_vocab_mask"
+      fi
+    fi
+    # BF16 GEMM table, for both arms: the decode and training linears resolve to
+    # the same kernels. The FP8 arm still runs lm_head in BF16, and without the
+    # table its rows change with M (decode batch vs. training chunk). The table
+    # is keyed by kernelName for the image's aiter (2037a77).
+    export AITER_CONFIG_GEMM_BF16="${AITER_CONFIG_GEMM_BF16:-$ATOMRL_DIR/configs/qwen3_8b_bf16_tuned_gemm.aiter-2037a77.csv}"
+    if [ "$ATOM_BF16" = "1" ]; then
+      export ATOMRL_ALIGN_SPLIT_KEYS="${ATOMRL_ALIGN_SPLIT_KEYS:-1024}"
+    else
+      # FP8 consistent arm: CK blockscale bpreshuffle GEMMs for rollout and the
+      # Lumen FP8 dense trainer, from one table, with graph-capturable decode.
+      export ATOMRL_ALIGN_STATIC_DECODE="${ATOMRL_ALIGN_STATIC_DECODE:-1}"
+      export ATOMRL_ALIGN_SPLIT_KEYS="${ATOMRL_ALIGN_SPLIT_KEYS:-512}"
+      export ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE=1 ATOM_USE_TRITON_GEMM=0
+      export AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_BPRESHUFFLE="${AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_BPRESHUFFLE:-$ATOMRL_DIR/atomrl/lumen/ops/gemm/configs/fp8_dense_bpreshuffle_gfx950.csv}"
+      export LUMEN_FP8_DENSE="${LUMEN_FP8_DENSE:-1}"
+      export LUMEN_FP8_DENSE_FWD="${LUMEN_FP8_DENSE_FWD:-bpreshuffle}"
+      export LUMEN_FP8_DENSE_DGRAD="${LUMEN_FP8_DENSE_DGRAD:-bpreshuffle}"
+      export LUMEN_FP8_DENSE_WGRAD="${LUMEN_FP8_DENSE_WGRAD:-bf16}"
+    fi
+  fi
   export VLLM_ROCM_USE_AITER=0 VLLM_ROCM_USE_AITER_MHA=0 VLLM_ROCM_USE_AITER_UNIFIED_ATTENTION=0 VLLM_ROCM_USE_AITER_LINEAR=0
   # Match the vLLM fp8 training-side configuration exactly: standard Lumen FP8
   # blockwise2d linear + norm, no HF attention patch and no rollout-specific
@@ -143,13 +206,33 @@ if [ "$MODE" = "atomfp8" ] || [ "$MODE" = "atom_fp8" ] || \
   fi
   # no-eager level=3 正式方案：enforce_eager=false + compilation_config.level=3 + sleep2
   # （sleep_mode 训练前释放 rollout KV/weights/CUDA graph，避免 backward OOM）。
-  EXTRA_ARGS+=(
-    policy.generation.vllm_cfg.enforce_eager=false
-    policy.generation.atom_cfg.engine_kwargs.enforce_eager=false
-    policy.generation.atom_cfg.engine_kwargs.compilation_config.level=3
-    policy.generation.vllm_cfg.enable_sleep_mode=true
-    policy.generation.vllm_cfg.sleep_level=2
-  )
+  # 一致性路径：decode 的 KV gather 地址每步变化，BF16 一致性走 eager；FP8 一致性
+  # 打开 STATIC_DECODE（固定形状，可 capture），走 level=0 的 CUDA graph。
+  if [ "$ATOMRL_CONSISTENT" = "1" ] && [ "${ATOMRL_ALIGN_STATIC_DECODE:-0}" != "1" ]; then
+    EXTRA_ARGS+=(
+      policy.generation.vllm_cfg.enforce_eager=true
+      policy.generation.atom_cfg.engine_kwargs.enforce_eager=true
+      policy.generation.atom_cfg.engine_kwargs.compilation_config.level=0
+      policy.generation.vllm_cfg.enable_sleep_mode=true
+      policy.generation.vllm_cfg.sleep_level=2
+    )
+  elif [ "$ATOMRL_CONSISTENT" = "1" ]; then
+    EXTRA_ARGS+=(
+      policy.generation.vllm_cfg.enforce_eager=false
+      policy.generation.atom_cfg.engine_kwargs.enforce_eager=false
+      policy.generation.atom_cfg.engine_kwargs.compilation_config.level=0
+      policy.generation.vllm_cfg.enable_sleep_mode=true
+      policy.generation.vllm_cfg.sleep_level=2
+    )
+  else
+    EXTRA_ARGS+=(
+      policy.generation.vllm_cfg.enforce_eager=false
+      policy.generation.atom_cfg.engine_kwargs.enforce_eager=false
+      policy.generation.atom_cfg.engine_kwargs.compilation_config.level=3
+      policy.generation.vllm_cfg.enable_sleep_mode=true
+      policy.generation.vllm_cfg.sleep_level=2
+    )
+  fi
   if [ "$ATOM_BF16" = "0" ]; then
     ATOM_ONLINE_QUANT="${ATOM_ONLINE_QUANT:-per_block_fp8}"
     EXTRA_ARGS+=(
@@ -183,7 +266,7 @@ if [ "${ENABLE_MORI:-false}" = "true" ] || [ "${ENABLE_MORI:-0}" = "1" ]; then
 fi
 
 echo "$LOG" > /tmp/run_dapo_log.txt
-echo "=== MODE=$MODE TRAIN_FP8=$TRAIN_FP8 STEPS=$STEPS  CONFIG=$CONFIG  LOG=$LOG ==="
+echo "=== MODE=$MODE TRAIN_FP8=$TRAIN_FP8 ATOMRL_CONSISTENT=$ATOMRL_CONSISTENT STEPS=$STEPS  CONFIG=$CONFIG  LOG=$LOG ==="
 
 # Multi-node: one Ray cluster across the nodes, started from this script so
 # every raylet -- and so every Ray worker -- carries the environment set above.

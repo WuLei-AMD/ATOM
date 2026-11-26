@@ -727,6 +727,17 @@ class RLTrainer:
             weight_backend,
         )
 
+    def _release_actor_cache_before_kv_wake(self) -> None:
+        """Release the actor allocator cache when the rollout backend is ATOM.
+
+        ATOM's wake sizes the KV cache from memory the driver still reports as
+        used, and that reading includes the colocated actor's allocator cache.
+        The saved-block resume in the release image keeps the budget from going
+        negative after sleep; this only drops the actor cache on that same path.
+        """
+        if self._ray_use_atom:
+            self._release_actor_cached_memory()
+
     def _release_actor_cached_memory(self) -> None:
         """Drop the actors' cached-but-unused device memory before an ATOM replica
         sizes its KV cache.
@@ -1040,6 +1051,10 @@ class RLTrainer:
             sp["temperature"] = 1.0
         if want_logprobs:
             sp["logprobs"] = 0
+        # Sampling stops at EOS well short of the 2048-token attention boundary.
+        # Set this only when a run must score response positions past that point.
+        if os.environ.get("ATOMRL_IGNORE_EOS") == "1":
+            sp["ignore_eos"] = True
         return sp
 
     def _ray_eval_sampling_params(self) -> dict[str, Any]:
@@ -1257,6 +1272,7 @@ class RLTrainer:
                 )
         # 3) wake KV cache so the next rollout can run.
         if sleeping:
+            self._release_actor_cache_before_kv_wake()
             rollout_engine.wake(tags=["kv_cache"])
 
     def _sync_weights_rdma(self, mgr) -> None:
@@ -1361,6 +1377,7 @@ class RLTrainer:
             ),
         )
         if sleeping:
+            self._release_actor_cache_before_kv_wake()
             rollout_engine.wake(tags=["kv_cache"])
 
     def _sync_weights_safetensors(self, mgr) -> None:
@@ -1437,6 +1454,7 @@ class RLTrainer:
             ),
         }
         if sleeping:
+            self._release_actor_cache_before_kv_wake()
             rollout_engine.wake(tags=["kv_cache"])
 
     def _setup_ray_controller(self) -> None:
@@ -1558,10 +1576,13 @@ class RLTrainer:
                 detached=actor_role.detached,
             )
             fused_wg.start()
-            self._rendezvous_ray_group(fused_wg)
             spawned = fused_wg.spawn(["actor", "ref"])
             self._actor_wg = spawned["actor"]
             self._ref_wg = spawned["ref"]
+            # Spawn first. The fused class exports actor_get_node_ip, not
+            # get_node_ip, and both roles share this process, so one process
+            # group from the actor view covers the reference model too.
+            self._rendezvous_ray_group(self._actor_wg)
             self._actor_wg.call_all(
                 "init_model",
                 forward_only=(os.environ.get("ATOMRL_FORWARD_ONLY_INIT", "0") == "1"),
@@ -4758,6 +4779,16 @@ class RLTrainer:
         """
         tok = metrics.pop("mismatch_tok", None)
         n_seq = metrics.pop("mismatch_seq_n", None)
+        # Already the max across micro-batches and workers. Do not divide by
+        # token count; that would turn one large disagreement into a mean.
+        abs_max = metrics.pop("mismatch_abs_max", None)
+        if abs_max is not None:
+            metrics["mismatch/abs_max"] = abs_max
+        # A count of nonzero tokens. Workers already summed it; do not average
+        # it again or divide it by the token count.
+        count = metrics.pop("mismatch_count", None)
+        if count is not None:
+            metrics["mismatch/count"] = count
         per_token = {
             "mismatch_abs_sum": "mismatch/abs_diff",
             "mismatch_k3_sum": "mismatch/k3_kl",
@@ -4905,7 +4936,14 @@ class RLTrainer:
         keys = set().union(*(o.keys() for o in outputs))
         for key in keys:
             vals = [float(o[key]) for o in outputs if key in o]
-            merged[key] = float(sum(vals) / max(1, len(vals)))
+            # Workers already reduced micro-batches. This key is a max, so the
+            # cross-worker reduce is max as well; every other key stays a mean.
+            if key == "mismatch_abs_max":
+                merged[key] = float(max(vals)) if vals else 0.0
+            elif key == "mismatch_count":
+                merged[key] = float(sum(vals))
+            else:
+                merged[key] = float(sum(vals) / max(1, len(vals)))
         return merged
 
     def _reset_actor_memory_stats(self) -> None:
@@ -5217,6 +5255,28 @@ class RLTrainer:
                 for i in range(response_mask.shape[0])
             ]
 
+            trace_dir = os.environ.get("ATOMRL_TRAIN_DECODE_TRACE_DIR", "")
+            if trace_dir and self._rank == 0 and rollout_lp is not None:
+                # Opt-in forensic capture for an exact train-vs-decode replay.
+                # These are pre-update values; writing CPU tensors keeps the
+                # worker forward and its reductions unchanged.
+                os.makedirs(trace_dir, exist_ok=True)
+                trace_path = os.path.join(trace_dir, f"step-{step:05d}.pt")
+                torch.save(
+                    {
+                        "input_ids": sequences.cpu(),
+                        "attention_mask": seq_mask.cpu(),
+                        "response_mask": response_mask.cpu(),
+                        "old_log_probs": old_log_probs.cpu(),
+                        "rollout_log_probs": rollout_lp.cpu(),
+                        "prompt_lengths": prompt_lengths,
+                    },
+                    trace_path,
+                )
+                logger.info(
+                    "[step=%d] saved train/decode trace to %s", step, trace_path
+                )
+
             tensors = {
                 "input_ids": sequences,
                 "attention_mask": seq_mask,
@@ -5338,6 +5398,10 @@ class RLTrainer:
             _pt = metrics.pop("ppo_kl_tok", None)
             if _ps is not None and _pt:
                 metrics["ppo_kl"] = _ps / max(_pt, 1e-6)
+            _kls = metrics.pop("kl_sum", None)
+            _klt = metrics.pop("kl_tok", None)
+            if _kls is not None and _klt:
+                metrics["actor/kl"] = _kls / max(_klt, 1e-6)
             self._finalize_mismatch_metrics(metrics)
 
             if _rc_metrics_ray:

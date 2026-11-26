@@ -10,6 +10,10 @@
 """Unified Lumen configuration — single dataclass covering quantization,
 attention, norm replacement, and execution/fusion features.
 
+Operator implementations live next to the existing kernels, ops, and
+modules. This module parses the configuration and decides which operators
+to install.
+
 Usage::
 
     from atomrl.lumen.config import LumenConfig
@@ -96,6 +100,8 @@ _ARG_MAP: dict[str, tuple[str, ...]] = {
     "lora_alpha": ("lora_alpha",),
     "lora_dropout": ("lora_dropout",),
     "use_8bit_adam": ("use_8bit_adam",),
+    "rollout": ("lumen_rollout",),
+    "atom_ops": ("lumen_atom_ops", "atom_ops"),
 }
 
 
@@ -195,6 +201,21 @@ class LumenConfig:
     hip_graphs: bool = False
     fp8_checkpoint: bool = False
 
+    # -- Rollout: forward-op alignment with inference engines --
+    rollout: str = (
+        ""  # "" = default Lumen ops, "ATOM" = align forward with ATOM inference
+    )
+    # Comma-separated tags applied on top of rollout=ATOM. LUMEN_ATOM_OPS is merged in.
+    # The checklist of what rollout=ATOM already replaces, and what each tag adds,
+    # is qwen3-8b-lumen-toward-atom.html, section 二.
+    # rmsnorm: Qwen3RMSNorm -> aiter.rmsnorm2d_fwd
+    # residual_rmsnorm: residual add + RMSNorm -> aiter.rmsnorm2d_fwd_with_add
+    # qkv: q_proj, k_proj, v_proj -> one tgemm.mm on the concatenated weight
+    # rope: Qwen3 RoPE -> aiter rope_cached_positions_2c_fwd_inplace
+    # varlen_attn: PyTorch SDPA -> aiter.flash_attn_varlen_func
+    # gate_up: gate_proj, up_proj -> one tgemm.mm on the concatenated weight
+    atom_ops: str = ""
+
     # -- Tier 0: FP8 weight storage (applied before everything else) --
     fp8_param_manager: bool = False
 
@@ -265,7 +286,8 @@ class LumenConfig:
     def has_any_features(self) -> bool:
         """Return True if any Lumen feature is enabled."""
         return (
-            self.quant_config.is_quantized
+            bool(self.rollout)
+            or self.quant_config.is_quantized
             or self.lumen_norm
             or self.hf_attn_patch
             or self.lumen_linear
@@ -321,6 +343,9 @@ class LumenConfig:
                 "dit_sdpa_triton_forward requires dit_sdpa_efficient so its "
                 "forward uses the matching efficient backward"
             )
+
+        if self.rollout.upper() == "ATOM":
+            return self._enable_atom_rollout(model)
 
         # 0a. FP8 param storage (replaces weight.data with FP8, freezes)
         fp8pm_mgr = None
@@ -460,7 +485,128 @@ class LumenConfig:
         )
         return model
 
-    def _patch_norms(self, model) -> None:
+    def _enable_atom_rollout(self, model):
+        """Align the training forward with ATOM inference, op by op.
+
+        Norm, SDPA, linear and MLP activation always move to the kernels ATOM
+        runs; each ``atom_ops`` tag adds one more Qwen3 fusion. FP8 quantized
+        training is not installed on this path: with ``scaling=blockwise2d``
+        the linears run ATOM's ``per_block_fp8`` arithmetic instead.
+        """
+        tags = self.atom_op_tags()
+        if "residual_rmsnorm" in tags:
+            tags.add("rmsnorm")
+        self._patch_norms(
+            model,
+            atom_mode=True,
+            extra_classes=("Qwen3RMSNorm",) if "rmsnorm" in tags else (),
+        )
+        try:
+            self._patch_sdpa()
+        except ImportError as exc:
+            _rank0_print(f"> ATOM rollout: SDPA patch skipped ({exc})")
+        LumenConfig._atom_fp8 = self.scaling == "blockwise2d"
+        if LumenConfig._atom_fp8:
+            _rank0_print(
+                "> ATOM rollout: linears except lm_head run ATOM per_block_fp8 "
+                "(Triton blockscale)"
+            )
+        if "varlen_attn" in tags:
+            from atomrl.lumen.ops.attention.varlen_sdpa_patch import patch_varlen_attn
+
+            patch_varlen_attn()
+        self._patch_linear(model, atom_mode=True)
+        from atomrl.lumen.models import qwen3_fusion
+        from atomrl.lumen.ops.mlp.mlp_activation_patch import patch_mlp_activation
+
+        patch_mlp_activation(model)
+        if "qkv" in tags:
+            qwen3_fusion.patch_qwen3_qkv(model)
+        if "gate_up" in tags:
+            qwen3_fusion.patch_qwen3_gate_up(model)
+        if "rope" in tags:
+            qwen3_fusion.patch_qwen3_rope(model)
+        if "residual_rmsnorm" in tags:
+            qwen3_fusion.patch_qwen3_residual_rmsnorm(model)
+        model._lumen_config = self
+        tag_text = ",".join(sorted(tags)) if tags else "none"
+        _rank0_print(
+            "> ATOM rollout mode: forward ops aligned with ATOM inference; "
+            f"atom_ops={tag_text}"
+        )
+        return None, model
+
+    def atom_op_tags(self) -> set[str]:
+        """Tags that turn on one ATOM operator replacement at a time."""
+        known = {"rmsnorm", "residual_rmsnorm", "qkv", "rope", "varlen_attn", "gate_up"}
+        raw = ",".join(
+            part
+            for part in (self.atom_ops, os.environ.get("LUMEN_ATOM_OPS", ""))
+            if part
+        )
+        tags = {part.strip() for part in raw.split(",") if part.strip()}
+        unknown = tags - known
+        if unknown:
+            _rank0_print(
+                f"> ATOM atom_ops ignored unknown tags: {', '.join(sorted(unknown))}"
+            )
+        return tags & known
+
+    # Set by enable() for rollout=ATOM with blockwise2d FP8 training.
+    _atom_fp8 = False
+
+    @staticmethod
+    def _atom_fp8_mm(x, weight, bias):
+        """ATOM per_block_fp8 linear: the forward ATOM runs for qkv/o/gate_up/down.
+
+        The weight is quantized with ATOM's 128x128 arithmetic (Lumen's HIP
+        tile quant differs from it in a few elements per layer), the input by
+        aiter's 1x128 HIP quant with a row-major scale, and the product by the
+        Triton blockscale GEMM. ATOM takes that GEMM with
+        ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE=0 and ATOM_USE_TRITON_GEMM=1; its
+        rows do not depend on M, while the default bpreshuffle and CK
+        dispatches change kernels with M.
+        """
+        from aiter import QuantType, dtypes, get_hip_quant
+        from aiter.ops.triton.gemm.basic.gemm_a8w8_blockscale import (
+            gemm_a8w8_blockscale,
+        )
+
+        from atomrl.lumen.ops.quantize.fp8_blockscale_weight import (
+            quantize_weight_fp8_128x128,
+        )
+
+        n, k = weight.shape
+        orig_shape = x.shape
+        w_q, w_scale = quantize_weight_fp8_128x128(weight.detach(), dtypes.fp8)
+        x_q, x_scale = get_hip_quant(QuantType.per_1x128)(
+            x.reshape(-1, k).contiguous(), quant_dtype=dtypes.fp8, transpose_scale=False
+        )
+        y = gemm_a8w8_blockscale(x_q, w_q, x_scale, w_scale, dtype=x.dtype)
+        if bias is not None:
+            y += bias
+        return y.reshape(*orig_shape[:-1], n)
+
+    @staticmethod
+    def _atom_mm(tgemm, x, weight, bias, otype, fp8=True):
+        """One ATOM-mode linear: per_block_fp8 when enabled, else stable ``tgemm.mm``."""
+        if fp8 and LumenConfig._atom_fp8:
+            return LumenConfig._atom_fp8_mm(x, weight, bias)
+        from atomrl.lumen.ops.gemm.stable_tgemm_mm import stable_tgemm_mm
+
+        return stable_tgemm_mm(tgemm, x, weight, bias, otype)
+
+    def _patch_norms(
+        self, model, *, atom_mode: bool = False, extra_classes: tuple[str, ...] = ()
+    ) -> None:
+        if atom_mode:
+            from atomrl.lumen.ops.normalization.rmsnorm_layernorm_patch import (
+                patch_atom_norms,
+            )
+
+            patch_atom_norms(model, extra_classes=extra_classes)
+            return
+
         import torch
 
         from atomrl.lumen.ops.normalization import LumenLayerNorm, LumenRMSNorm
@@ -544,12 +690,19 @@ class LumenConfig:
         to ``torch.mm`` (which internally uses hipBLASLt via PyTorch).
         """
 
-    def _patch_linear(self, model) -> None:
+    def _patch_linear(self, model, *, atom_mode: bool = False) -> None:
         """Replace ``nn.Linear`` forward with AITER GEMM (BF16, autograd-safe).
 
         Runs ``_auto_tune_bf16_gemm`` first to ensure hipBLASLt tuning
         configs exist, then patches forward with ``dispatch_gemm``.
+        ``atom_mode`` uses ``TunedGemm.mm``, the entry ATOM inference calls.
         """
+        if atom_mode:
+            from atomrl.lumen.ops.gemm.linear_patch import patch_atom_linear
+
+            patch_atom_linear(model)
+            return
+
         import torch
         from torch import nn
 
