@@ -5,10 +5,13 @@
 """Runtime (import-time) patch registrations."""
 
 from atomrl.lumen.patches.runtime import (
+    moe_dispatch as moe_dispatch,
+)
+from atomrl.lumen.patches.runtime import (
     moe_fused_router as moe_fused_router,
 )
 
-__all__ = ["moe_fused_router"]
+__all__ = ["moe_dispatch", "moe_fused_router"]
 
 
 def apply_import_patches(*, default_only: bool = True, dry_run: bool = False):

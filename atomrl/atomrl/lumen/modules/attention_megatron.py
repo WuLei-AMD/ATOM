@@ -190,7 +190,7 @@ class LumenDotProductAttention(MegatronModule):
         Returns:
             context: [sq, b, hp]   (hp = np * hn)
         """
-        materialize = self.backend != "aiter_csrc" or self.cp_size > 1
+        materialize = self.backend not in ("aiter_csrc", "aiter_opus") or self.cp_size > 1
         q = _sbhd_to_bshd(query, materialize)
         k = _sbhd_to_bshd(key, materialize)
         v = _sbhd_to_bshd(value, materialize)

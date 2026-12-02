@@ -37,6 +37,22 @@ def patch_core_attention(spec) -> None:
                 patch_core_attention(layer_spec)
 
 
+def _load_plain_norm_state(module, state_dict, prefix, *args):
+    """Load checkpoints saved from a plain norm (``weight`` without ``_norm.``).
+
+    The wrapper registers one Parameter under both ``weight`` and
+    ``_norm.weight``; plain-norm checkpoints carry only the former and may
+    carry an ``_extra_state`` entry the wrapper does not define.
+    """
+    for name in ("weight", "bias"):
+        key, inner = f"{prefix}{name}", f"{prefix}_norm.{name}"
+        if key in state_dict and inner not in state_dict:
+            # Only ``weight`` is re-registered on the wrapper itself.
+            value = state_dict[key] if hasattr(module, name) else state_dict.pop(key)
+            state_dict[inner] = value
+    state_dict.pop(f"{prefix}_extra_state", None)
+
+
 class _MegatronCompatibleTLRMSNorm(torch.nn.Module):
     """Megatron-Core factory wrapper for :class:`LumenRMSNorm`."""
 
@@ -46,6 +62,7 @@ class _MegatronCompatibleTLRMSNorm(torch.nn.Module):
 
         self._norm = LumenRMSNorm(hidden_size, eps=eps)
         self.weight = self._norm.weight
+        self._register_load_state_dict_pre_hook(_load_plain_norm_state, with_module=True)
 
     def forward(self, x):
         return self._norm(x)
@@ -60,6 +77,7 @@ class _MegatronCompatibleTLLayerNorm(torch.nn.Module):
 
         self._norm = LumenLayerNorm(hidden_size, eps=eps)
         self.weight = self._norm.weight
+        self._register_load_state_dict_pre_hook(_load_plain_norm_state, with_module=True)
 
     def forward(self, x):
         return self._norm(x)
@@ -80,6 +98,7 @@ class _MegatronCompatibleTLNorm(torch.nn.Module):
 
             self._norm = LumenLayerNorm(hidden_size, eps=eps)
         self.weight = self._norm.weight
+        self._register_load_state_dict_pre_hook(_load_plain_norm_state, with_module=True)
 
     def forward(self, x):
         return self._norm(x)

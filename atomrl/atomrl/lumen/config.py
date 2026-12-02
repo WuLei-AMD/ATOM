@@ -76,6 +76,7 @@ _ARG_MAP: dict[str, tuple[str, ...]] = {
     "lumen_norm": ("lumen_norm",),
     "hf_attn_patch": ("hf_attn_patch",),
     "lumen_linear": ("lumen_linear",),
+    "sonic_moe": ("lumen_sonic_moe",),
     "aiter_conv": ("lumen_aiter_conv", "aiter_conv"),
     "dit_sdpa_efficient": ("lumen_dit_sdpa_efficient",),
     "dit_sdpa_triton_forward": ("lumen_dit_sdpa_triton_forward",),
@@ -171,6 +172,9 @@ class LumenConfig:
 
     # -- Tier 2: Linear GEMM patching (BF16) --
     lumen_linear: bool = False
+
+    # -- Tier 2: Megatron MoE expert replacement (BF16) --
+    sonic_moe: bool = False
 
     # -- Tier 2: Conv2d/Conv3d (AITER forward, PyTorch backward) --
     aiter_conv: bool = False
@@ -269,6 +273,7 @@ class LumenConfig:
             or self.lumen_norm
             or self.hf_attn_patch
             or self.lumen_linear
+            or self.sonic_moe
             or self.aiter_conv
             or self.dit_sdpa_efficient
             or self.dit_sdpa_triton_forward
@@ -342,6 +347,10 @@ class LumenConfig:
         # 1c. Linear GEMM patching (BF16 AITER Triton)
         if self.lumen_linear:
             self._patch_linear(model)
+
+        # 1d. Megatron MoE expert replacement
+        if self.sonic_moe:
+            self._patch_sonic_moe(model)
 
         if self.aiter_conv:
             self._patch_conv(model)
@@ -543,6 +552,18 @@ class LumenConfig:
         tuned GEMM injection and let ``tuned_gemm.gemm_a16w16`` fall back
         to ``torch.mm`` (which internally uses hipBLASLt via PyTorch).
         """
+
+    def _patch_sonic_moe(self, model) -> None:
+        """Replace Megatron MoE expert MLPs with SonicMoE."""
+        if self.quant_config.is_quantized:
+            raise ValueError("SonicMoE currently supports BF16 training only")
+
+        from atomrl.lumen.modules.sonic_moe import replace_megatron_moe_experts
+
+        count = replace_megatron_moe_experts(model)
+        if count == 0:
+            raise ValueError("sonic_moe=True but no Megatron MoELayer modules were found")
+        _rank0_print(f"> Replaced {count} Megatron MoE expert modules with SonicMoE")
 
     def _patch_linear(self, model) -> None:
         """Replace ``nn.Linear`` forward with AITER GEMM (BF16, autograd-safe).
@@ -762,6 +783,8 @@ class LumenConfig:
             parts.append("hf_attn_patch")
         if self.lumen_linear:
             parts.append("lumen_linear")
+        if self.sonic_moe:
+            parts.append("sonic_moe")
         if self.aiter_conv:
             parts.append("aiter_conv")
         if self.dit_sdpa_efficient:

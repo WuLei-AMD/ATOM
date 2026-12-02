@@ -36,7 +36,7 @@ Example::
 """
 
 import torch
-from megatron.core import tensor_parallel
+from megatron.core import parallel_state, tensor_parallel
 from megatron.training import get_args, get_tokenizer, print_rank_0
 from megatron.training.utils import (
     get_batch_on_this_cp_rank,
@@ -187,7 +187,14 @@ def get_batch(data_iterator, vp_stage=None):
     else:
         data = None
 
-    data_b = tensor_parallel.broadcast_data(["input_ids", "labels"], data, torch.int64)
+    if data is not None and parallel_state.get_tensor_model_parallel_world_size() == 1:
+        # broadcast_data's size exchange blocks the host until the GPU drains.
+        data_b = {
+            key: data[key].to(torch.int64).pin_memory().cuda(non_blocking=True)
+            for key in ("input_ids", "labels")
+        }
+    else:
+        data_b = tensor_parallel.broadcast_data(["input_ids", "labels"], data, torch.int64)
 
     tokens = data_b["input_ids"].contiguous()
     labels = data_b["labels"].contiguous()

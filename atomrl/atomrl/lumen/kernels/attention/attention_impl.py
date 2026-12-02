@@ -14,7 +14,12 @@ environment variable ``LUMEN_ATTN_KERNEL_BACKEND``:
 
     LUMEN_ATTN_KERNEL_BACKEND=auto    # (default) prefer csrc, fallback triton
     LUMEN_ATTN_KERNEL_BACKEND=csrc    # force csrc, fallback triton if missing
+    LUMEN_ATTN_KERNEL_BACKEND=opus    # probe csrc + the OPUS forward as well
     LUMEN_ATTN_KERNEL_BACKEND=triton  # always use triton
+
+This variable only controls kernel probing inside this module. A training run
+selects the OPUS forward with ``--lumen-attn-backend opus``, which routes
+through :func:`atomrl.lumen.ops.attention.attention.attention`.
 
 **Extending with new aiter kernels**
 
@@ -106,14 +111,17 @@ def _get_aiter_mha():
 
 def _initialize_aiter_csrc() -> None:
     """Register the C++/ASM operations provided by the installed AITER build."""
-    if _BACKEND_PREF not in ("auto", "csrc"):
+    if _BACKEND_PREF not in ("auto", "csrc", "opus"):
         return
-    _get_aiter_mha()
+    mha = _get_aiter_mha()
     _CSRC_OPS.update(
         {
             "flash_attn_fwd": True,
             "flash_attn_bwd": True,
             "flash_attn_fp8_pertensor_fwd": True,
+            # OPUS gfx950 bf16 dense forward. There is no OPUS backward kernel,
+            # so the opus backend pairs it with the CK/asm backward.
+            "fmha_fwd_bf16_opus_fwd": hasattr(mha, "fmha_fwd_bf16_opus_fwd"),
         }
     )
 
@@ -499,6 +507,135 @@ if csrc_available("flash_attn_fp8_pertensor_fwd"):
             device=q.device,
         )
         return out, softmax_lse
+
+
+# ── 4.1c  opus – gfx950 bf16 dense forward (forward-only) ─────────────
+#
+# AITER has no OPUS backward kernel, so the opus backend reuses the CK/asm
+# backward. The OPUS LSE is the quantity and layout that backward consumes:
+# log-sum-exp of the scaled scores, natural log, float32, [B, H_q, S].
+
+
+def _opus_kernel_supported(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> bool:
+    """Arch / dtype / head-dim / KV-extent gate of the dense OPUS forward."""
+    supported = getattr(_get_aiter_mha(), "fmha_fwd_bf16_opus_supported", None)
+    if supported is not None:
+        return bool(supported(q, k, v))
+    from aiter.jit.utils.chip_info import get_gfx
+
+    if get_gfx() != "gfx950":
+        return False
+    if q.dtype != torch.bfloat16 or k.dtype != q.dtype or v.dtype != q.dtype:
+        return False
+    if q.dim() != 4 or k.dim() != 4 or v.dim() != 4:
+        return False
+    if q.size(0) != k.size(0) or k.shape[:3] != v.shape[:3]:
+        return False
+    if q.size(2) % k.size(2) != 0 or q.stride(-1) != 1:
+        return False
+    if k.stride(-1) != 1 or v.stride(-1) != 1:
+        return False
+    hdim_q, hdim_v = q.size(-1), v.size(-1)
+    if k.size(-1) != hdim_q:
+        return False
+    if hdim_q == 192 and hdim_v == 128:
+        return True
+    if hdim_q != 128 or hdim_v != 128:
+        return False
+    # The D=128 kernel addresses KV with a 32-bit buffer offset.
+    kv_stride = max(k.stride(1), v.stride(1))
+    return k.size(1) * kv_stride * k.element_size() < (1 << 32)
+
+
+if csrc_available("fmha_fwd_bf16_opus_fwd"):
+
+    @_torch_custom_op_wrapper(
+        "lumen::attention_opus_forward_impl",
+        mutates_args=(),
+        device_types="cuda",
+    )
+    def attention_opus_forward_impl(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        softmax_scale: float,
+        causal: bool,
+        seq_major_out: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        batch, seqlen_q, nhead_q, _ = q.shape
+        hdim_v = v.shape[3]
+
+        # The kernel reads out's strides, so a seq-major buffer costs it nothing
+        # and lets a Megatron-style [s, b, ...] consumer transpose for free.
+        if seq_major_out:
+            out = torch.empty(
+                (seqlen_q, batch, nhead_q, hdim_v), dtype=q.dtype, device=q.device
+            ).permute(1, 0, 2, 3)
+        else:
+            out = torch.empty(
+                (batch, seqlen_q, nhead_q, hdim_v), dtype=q.dtype, device=q.device
+            )
+        softmax_lse = torch.empty(
+            (batch, nhead_q, seqlen_q), dtype=torch.float32, device=q.device
+        )
+        _get_aiter_mha().fmha_fwd_bf16_opus_fwd(
+            q,
+            k,
+            v,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            out=out,
+            lse=softmax_lse,
+        )
+        return out, softmax_lse
+
+    @attention_opus_forward_impl.register_fake
+    def _attention_opus_forward_impl_fake(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        softmax_scale: float,
+        causal: bool,
+        seq_major_out: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        batch, seqlen_q, nhead_q, _ = q.shape
+        hdim_v = v.shape[3]
+        if seq_major_out:
+            out = torch.empty(
+                (seqlen_q, batch, nhead_q, hdim_v), dtype=q.dtype, device=q.device
+            ).permute(1, 0, 2, 3)
+        else:
+            out = torch.empty(
+                (batch, seqlen_q, nhead_q, hdim_v), dtype=q.dtype, device=q.device
+            )
+        softmax_lse = torch.empty(
+            (batch, nhead_q, seqlen_q), dtype=torch.float32, device=q.device
+        )
+        return out, softmax_lse
+
+
+def opus_available(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    dropout_p: float = 0.0,
+    window_size_left: int = -1,
+    window_size_right: int = -1,
+    bias: torch.Tensor | None = None,
+    alibi_slopes: torch.Tensor | None = None,
+) -> bool:
+    """Whether the OPUS forward can serve this call (False when not built in)."""
+    if not csrc_available("fmha_fwd_bf16_opus_fwd"):
+        return False
+    if dropout_p != 0.0 or bias is not None or alibi_slopes is not None:
+        return False
+    if window_size_left != -1 or window_size_right != -1:
+        return False
+    try:
+        return _opus_kernel_supported(q, k, v)
+    except (AttributeError, ImportError, RuntimeError, TypeError) as e:
+        logger.warning("opus_available: eligibility probe failed: %s", e)
+        return False
 
 
 # ── 4.2  Triton – FP8 blockwise ────────────────────────────────────────
