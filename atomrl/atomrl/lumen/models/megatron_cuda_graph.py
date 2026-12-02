@@ -162,7 +162,11 @@ def _group_runner_mempools() -> None:
             key = (len(runners), index)
             if key not in pools:
                 pools[key] = torch.cuda.graph_pool_handle()
-            runner.mempool = pools[key]
+            if hasattr(runner, "fwd_mempool"):
+                # Megatron-LM 0.15: separate forward and backward pool attributes.
+                runner.fwd_mempool = runner.bwd_mempool = pools[key]
+            else:
+                runner.mempool = pools[key]
             group_sizes[key] = group_sizes.get(key, 0) + 1
 
     print_rank_0(

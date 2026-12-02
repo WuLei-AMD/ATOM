@@ -1191,7 +1191,9 @@ def make_forward_step(
         zero_last_loss_mask: Forwarded to :func:`_get_synthetic_batch`.
     """
 
-    def forward_step(data_iterator, model: GPTModel):
+    def forward_step(
+        data_iterator, model: GPTModel, return_schedule_plan: bool = False
+    ):
         global _warmup_step_counter, _warmup_completed
 
         args = get_args()
@@ -1249,14 +1251,31 @@ def make_forward_step(
                 )
         timers("batch-generator").stop()
 
-        with stimer, get_cpu_offload_context(args):
-            output_tensor = model(
-                tokens,
-                position_ids,
-                attention_mask,
-                labels=labels,
-                loss_mask=loss_mask,
-            )
+        with stimer:
+            if return_schedule_plan:
+                # Combined 1F1B (--overlap-moe-expert-parallel-comm): Megatron
+                # runs the plan itself, interleaving one microbatch's EP
+                # all-to-all with another's compute.
+                assert getattr(args, "overlap_moe_expert_parallel_comm", False), (
+                    "overlap_moe_expert_parallel_comm must be enabled to return "
+                    "the schedule plan"
+                )
+                output_tensor = model.build_schedule_plan(
+                    tokens,
+                    position_ids,
+                    attention_mask,
+                    labels=labels,
+                    loss_mask=loss_mask,
+                )
+            else:
+                with get_cpu_offload_context(args):
+                    output_tensor = model(
+                        tokens,
+                        position_ids,
+                        attention_mask,
+                        labels=labels,
+                        loss_mask=loss_mask,
+                    )
 
         return output_tensor, partial(loss_fn, loss_mask, model=model)
 

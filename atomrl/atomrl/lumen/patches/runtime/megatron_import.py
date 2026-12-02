@@ -741,8 +741,12 @@ def install_fused_residual_norm():
     def _patched_init(self, *args, **kwargs):
         _orig_init(self, *args, **kwargs)
 
+        # Combined 1F1B (--overlap-moe-expert-parallel-comm) runs the layer as
+        # separate attention and MoE callables and never calls ``_forward_mlp``,
+        # which is where the deferred attention BDA add would be applied.
         _can_defer = (
             _FUSED_RESIDUAL_NORM
+            and not getattr(self.config, "overlap_moe_expert_parallel_comm", False)
             and self.hidden_dropout == 0.0
             and isinstance(self.cross_attention, IdentityOp)
             and isinstance(self.cross_attn_bda, IdentityFuncOp)
