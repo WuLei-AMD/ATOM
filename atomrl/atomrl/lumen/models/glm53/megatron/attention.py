@@ -33,6 +33,7 @@ from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.spec_utils import ModuleSpec
 
 from atomrl.lumen.kernels.glm53.sparse_mla import sparse_mla_576_512
+from atomrl.lumen.kernels.glm53.sparse_mla_cp import sparse_mla_576_512_cp
 from atomrl.lumen.models.dsv4.megatron.deepseek_v4 import _allreduce_kv_grad_fp32
 from atomrl.lumen.models.dsv4.megatron.layers import (
     LumenColumnParallelLinear,
@@ -45,6 +46,7 @@ from atomrl.lumen.models.glm53.megatron.index_share import (
     indexer_source_layers,
 )
 from atomrl.lumen.models.glm53.megatron.indexer import GlmDSAIndexer
+from atomrl.lumen.ops.glm53.cp import cp_local_positions
 from atomrl.lumen.ops.glm53.rope import apply_interleaved_rope, interleaved_rope_cos_sin
 
 # HF GlmMoeDsaRMSNorm default eps for q_a_layernorm / kv_a_layernorm
@@ -68,15 +70,15 @@ class GlmMoeDsaAttention(MegatronModule):
 
         if pg_collection is None:
             pg_collection = ProcessGroupCollection.use_mpu_process_groups(
-                required_pgs=["tp"]
+                required_pgs=["tp", "cp"]
             )
         self.pg_collection = pg_collection
         self.tp_group = pg_collection.tp
-        cp_group = getattr(pg_collection, "cp", None)
-        if cp_group is not None and cp_group.size() > 1:
-            raise NotImplementedError(
-                "GLM-5.3 attention: context parallelism is milestone M5"
-            )
+        # context parallelism: queries/KV rows are sharded along the sequence; the
+        # sparse core gathers the whole KV (see kernels.glm53.sparse_mla_cp)
+        self.cp_group = getattr(pg_collection, "cp", None)
+        self.cp_size = self.cp_group.size() if self.cp_group is not None else 1
+        self.cp_layout = getattr(config, "glm53_cp_layout", "zigzag")
 
         self.layer_id = layer_number - 1
         self.hidden = config.hidden_size
@@ -206,7 +208,12 @@ class GlmMoeDsaAttention(MegatronModule):
         latent = self.kv_layernorm(kv[..., : self.kv_lora_rank])
         k_rope = kv[..., self.kv_lora_rank :]
 
-        positions = torch.arange(s, device=x.device)
+        if self.cp_size > 1:  # global positions of this rank's tokens
+            positions = cp_local_positions(
+                s, self.cp_size, self.cp_group.rank(), self.cp_layout, x.device
+            )
+        else:
+            positions = torch.arange(s, device=x.device)
         cos, sin = interleaved_rope_cos_sin(positions, rd, self.rope_theta)
         q_rope = apply_interleaved_rope(q_rope, cos, sin)
         k_rope = apply_interleaved_rope(k_rope, cos, sin)
@@ -226,24 +233,32 @@ class GlmMoeDsaAttention(MegatronModule):
         kv_full = torch.cat([latent, k_rope], dim=-1)  # [s, b, 576]
         kv_full = _allreduce_kv_grad_fp32(kv_full, self.tp_group)
 
-        topk = self._select_topk(x, q_c)  # [b, s, K]
+        topk = self._select_topk(x, q_c)  # [b, s, K] natural global positions
 
-        # flatten to the kernel's [N, H, D] / [Nkv, D] layout (batch-major)
+        # flatten to the kernel's [N, H, D] layout (batch-major)
         q_flat = q_full.permute(1, 0, 2, 3).reshape(b * s, nh, -1)
-        kv_flat = kv_full.permute(1, 0, 2).reshape(b * s, -1)
-        idx = topk
-        if b > 1:
-            off = (torch.arange(b, device=idx.device, dtype=idx.dtype) * s).view(
-                b, 1, 1
-            )
-            idx = torch.where(idx >= 0, idx + off, idx)
-        o_lat = sparse_mla_576_512(
-            q_flat,
-            kv_flat,
-            idx.reshape(b * s, -1),
-            self.softmax_scale,
-            "torch" if self.fp32_core else self.backend,
-        )  # [b*s, nh, 512]
+        backend = "torch" if self.fp32_core else self.backend
+        if self.cp_size > 1:
+            o_lat = sparse_mla_576_512_cp(
+                q_flat,
+                kv_full.permute(1, 0, 2),  # [b, s_local, 576]
+                topk,
+                self.softmax_scale,
+                self.cp_group,
+                self.cp_layout,
+                backend,
+            )  # [b*s, nh, 512]
+        else:
+            kv_flat = kv_full.permute(1, 0, 2).reshape(b * s, -1)
+            idx = topk
+            if b > 1:
+                off = (torch.arange(b, device=idx.device, dtype=idx.dtype) * s).view(
+                    b, 1, 1
+                )
+                idx = torch.where(idx >= 0, idx + off, idx)
+            o_lat = sparse_mla_576_512(
+                q_flat, kv_flat, idx.reshape(b * s, -1), self.softmax_scale, backend
+            )  # [b*s, nh, 512]
         o_lat = o_lat.view(b, s, nh, self.kv_lora_rank).permute(1, 0, 2, 3)
         o = torch.einsum("sbhc,hvc->sbhv", o_lat, w_uv)  # [s, b, nh, v]
 

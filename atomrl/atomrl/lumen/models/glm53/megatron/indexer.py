@@ -24,6 +24,7 @@ from megatron.core.transformer.module import MegatronModule
 from torch import nn
 
 from atomrl.lumen.models.dsv4.megatron.layers import LumenDuplicatedLinear
+from atomrl.lumen.ops.glm53.cp import cp_local_positions, gather_seq_natural
 from atomrl.lumen.ops.glm53.rope import apply_interleaved_rope, interleaved_rope_cos_sin
 
 # fp32 elements allowed for one [chunk, H, T] score tile.
@@ -90,7 +91,10 @@ def indexer_topk(
 class GlmDSAIndexer(MegatronModule):
     def __init__(self, config, layer_id: int, pg_collection=None):
         super().__init__(config=config)
-        del pg_collection
+        # context parallelism: local queries, keys gathered over the CP group
+        self.cp_group = getattr(pg_collection, "cp", None)
+        self.cp_size = self.cp_group.size() if self.cp_group is not None else 1
+        self.cp_layout = getattr(config, "glm53_cp_layout", "zigzag")
         self.layer_id = layer_id
         self.hidden_size = config.hidden_size
         self.q_lora_rank = config.q_lora_rank
@@ -126,17 +130,33 @@ class GlmDSAIndexer(MegatronModule):
 
     @torch.no_grad()
     def forward(self, x: torch.Tensor, qr: torch.Tensor) -> torch.Tensor:
-        """x ``[S, B, hidden]``, qr ``[S, B, q_lora]`` -> ``[B, S, topk]`` int32."""
+        """x ``[s, B, hidden]``, qr ``[s, B, q_lora]`` -> ``[B, s, topk]`` int32.
+
+        ``s`` is the CP-local length; returned indices are natural *global*
+        positions (keys are gathered over the CP group into natural order).
+        """
         s, b, _ = x.shape
-        positions = torch.arange(s, device=x.device)
+        cp = self.cp_size
+        if cp > 1:
+            positions = cp_local_positions(
+                s, cp, self.cp_group.rank(), self.cp_layout, x.device
+            )
+        else:
+            positions = torch.arange(s, device=x.device)
         cos, sin = interleaved_rope_cos_sin(positions, self.rope_dim, self.rope_theta)
 
         q = self.linear_wq_b(qr)[0].view(s, b, self.n_heads, self.head_dim)
-        k = self.k_norm(self.linear_wk(x)[0])  # [S, B, D]
+        k = self.k_norm(self.linear_wk(x)[0])  # [s, B, D]
         rd = self.rope_dim
         q = torch.cat([apply_interleaved_rope(q[..., :rd], cos, sin), q[..., rd:]], -1)
         k = torch.cat([apply_interleaved_rope(k[..., :rd], cos, sin), k[..., rd:]], -1)
         w = self.linear_weights_proj(x)[0].float() * (self.n_heads**-0.5)
+
+        if cp > 1:
+            k = gather_seq_natural(k, 0, self.cp_group, self.cp_layout)  # [S, B, D]
+            k_positions = torch.arange(s * cp, device=x.device)
+        else:
+            k_positions = positions
 
         out = []
         for i in range(b):
@@ -147,7 +167,7 @@ class GlmDSAIndexer(MegatronModule):
                     w[:, i].contiguous(),
                     self.topk,
                     positions,
-                    positions,
+                    k_positions,
                     self.softmax_scale,
                 )
             )

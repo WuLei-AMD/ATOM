@@ -116,8 +116,17 @@ def glm53_transformer_config(hf: str | dict, **overrides):
         "init_method_std": c["initializer_range"],
         "transformer_impl": "local",
     }
+    cp_layout = overrides.pop("glm53_cp_layout", "zigzag")
+    # Megatron's __post_init__ rejects CP for variant "dsa" (it guards the stock
+    # DSAttention).  Our GLM attention/indexer implement CP themselves, so build the
+    # config with cp=1 and set the real size afterwards.
+    cp_size = overrides.pop("context_parallel_size", 1)
     kwargs.update(overrides)
     config = MLATransformerConfig(**kwargs)
+    config.context_parallel_size = cp_size
+    config.glm53_cp_layout = (
+        cp_layout  # "zigzag" (Megatron CP batch slicing) | "contiguous"
+    )
     config.glm53_indexer_types = indexer_types
     config.glm53_sparse_backend = "triton"
     config.glm53_freeze_indexer = True

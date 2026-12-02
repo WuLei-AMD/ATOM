@@ -24,6 +24,12 @@ DSA top-k indices and MoE expert selection of the golden run are forced on
 both bf16 variants.  The Lumen indexer is additionally checked against the
 golden selection on its own (top-k overlap) with no forcing.
 
+Context parallelism (``--cp N``, run under torchrun with N ranks): every rank replays
+the same golden, runs the Lumen layer on its own sequence shard (``--cp-layout``
+zigzag = Megatron batch slicing, or contiguous), the outputs are gathered back to
+natural order and the parameter gradients are summed over the CP group in fp32
+before the comparison.  Same tolerances as the single-rank run.
+
 Run (single GPU)::
 
     run_in_container.sh -g 0 -- python tests/integration/run_glm53_layer_parity.py \
@@ -52,15 +58,19 @@ def rel_err(a: torch.Tensor, b: torch.Tensor) -> float:
     return num / den
 
 
-def init_megatron(seed: int) -> None:
-    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-    os.environ.setdefault("MASTER_PORT", "29633")
-    dist.init_process_group("nccl", rank=0, world_size=1)
-    torch.cuda.set_device(0)
+def init_megatron(seed: int, cp: int = 1) -> None:
+    if cp > 1:  # launched by torchrun
+        dist.init_process_group("nccl")
+        torch.cuda.set_device(dist.get_rank() % torch.cuda.device_count())
+    else:
+        os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
+        os.environ.setdefault("MASTER_PORT", "29633")
+        dist.init_process_group("nccl", rank=0, world_size=1)
+        torch.cuda.set_device(0)
     from megatron.core import parallel_state as ps
     from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 
-    ps.initialize_model_parallel(1, 1)
+    ps.initialize_model_parallel(1, 1, context_parallel_size=cp)
     model_parallel_cuda_manual_seed(seed)
 
 
@@ -215,7 +225,7 @@ def main() -> int:
     ap.add_argument("--seq", type=int, default=4096)
     ap.add_argument("--batch", type=int, default=1)
     ap.add_argument("--seed", type=int, default=1234)
-    ap.add_argument("--backend", default="triton", choices=["triton", "torch"])
+    ap.add_argument("--backend", default="triton", choices=["triton", "aiter", "torch"])
     ap.add_argument(
         "--dtype",
         default="bf16",
@@ -256,10 +266,22 @@ def main() -> int:
         help="inject a deliberate bug into the Lumen layer (self-test: must FAIL)",
     )
     ap.add_argument("--out", default=None, help="write JSON report here")
+    ap.add_argument(
+        "--cp",
+        type=int,
+        default=1,
+        help="context-parallel size (= torchrun world size)",
+    )
+    ap.add_argument("--cp-layout", default="zigzag", choices=["zigzag", "contiguous"])
     args = ap.parse_args()
 
     t_start = time.time()
-    init_megatron(args.seed)
+    init_megatron(args.seed, args.cp)
+    cp_rank = dist.get_rank() if args.cp > 1 else 0
+    if cp_rank != 0:  # one report per run
+        import builtins
+
+        builtins.print = lambda *a, **k: None
     from atomrl.lumen.models.glm53.checkpoint.hf_layer_io import (
         HFCheckpointReader,
         load_megatron_layer,
@@ -307,29 +329,54 @@ def main() -> int:
         return cos, sin
 
     # ---- golden prefix: realistic layer input + IndexShare selection ----------
-    x = emb
-    prev_topk = None
-    for li in range(L):
-        raw = reader.read_layer(li, dev)
-        lay = build_hf_layer(hf_cfg, li, raw, torch.float32)
-        del raw
-        r = HFRun(lay, li, torch.float32)
-        with torch.no_grad():
-            x, _, _ = r.run(
-                x,
-                dy,
-                pos_emb_for(torch.float32),
-                position_ids,
-                prev_topk,
-                None,
-                None,
-                grad=False,
-            )
-        prev_topk = r.topk
-        del lay, r
-        torch.cuda.empty_cache()
-        print(f"   prefix layer {li} done ({time.time() - t_start:.0f}s)", flush=True)
-    x_in = x.detach().float()
+    # GLM53_XIN_CACHE: reuse the golden prefix of an earlier run.  The fp32 MoE prefix is
+    # not bitwise reproducible (index_add atomics) and some layers are ill-conditioned,
+    # so runs that must be compared with each other (e.g. cp=1 vs cp=4) share one x_in.
+    cache = os.environ.get("GLM53_XIN_CACHE")
+    if cache and os.path.exists(cache):
+        c = torch.load(cache, map_location=dev)
+        x_in, prev_topk = c["x_in"], c["prev_topk"]
+        print(f"   golden prefix loaded from {cache}", flush=True)
+    else:
+        x_in = prev_topk = None
+        if (
+            cp_rank == 0
+        ):  # under CP only rank 0 runs the prefix, the others get its result
+            x = emb
+            for li in range(L):
+                raw = reader.read_layer(li, dev)
+                lay = build_hf_layer(hf_cfg, li, raw, torch.float32)
+                del raw
+                r = HFRun(lay, li, torch.float32)
+                with torch.no_grad():
+                    x, _, _ = r.run(
+                        x,
+                        dy,
+                        pos_emb_for(torch.float32),
+                        position_ids,
+                        prev_topk,
+                        None,
+                        None,
+                        grad=False,
+                    )
+                prev_topk = r.topk
+                del lay, r
+                torch.cuda.empty_cache()
+                print(
+                    f"   prefix layer {li} done ({time.time() - t_start:.0f}s)",
+                    flush=True,
+                )
+            x_in = x.detach().float()
+        if args.cp > 1:
+            obj = [
+                None if x_in is None else x_in.cpu(),
+                None if prev_topk is None else prev_topk.cpu(),
+            ]
+            dist.broadcast_object_list(obj, src=0)
+            x_in = obj[0].to(dev)
+            prev_topk = None if obj[1] is None else obj[1].to(dev)
+        if cache and cp_rank == 0:
+            torch.save({"x_in": x_in, "prev_topk": prev_topk}, cache)
 
     # ---- golden fp32 ----------------------------------------------------------
     raw = reader.read_layer(L, dev)
@@ -340,6 +387,13 @@ def main() -> int:
     )
     topk_g = gold.topk  # [B, S, K] (own selection if full, prev if shared)
     routing_g = gold.routing
+    if args.cp > 1:
+        # discrete decisions of rank 0's golden are the truth for every rank (a near-tie
+        # can flip between per-rank golden runs and then rank r would replay another
+        # routing than the one rank 0 compares against)
+        for t in (topk_g, routing_g):
+            if t is not None:
+                dist.broadcast(t, src=0)
     assert gold_layer.self_attn.indexer is None or all(
         p.grad is None for p in gold_layer.self_attn.indexer.parameters()
     )
@@ -388,6 +442,8 @@ def main() -> int:
     cfg = glm53_transformer_config(
         os.path.join(args.ckpt, "config.json"),
         moe_enable_routing_replay=True,
+        context_parallel_size=args.cp,
+        glm53_cp_layout=args.cp_layout,
         **(
             {}
             if cdt == torch.bfloat16
@@ -415,16 +471,29 @@ def main() -> int:
     sbh = lambda t: t.transpose(0, 1).contiguous()
     src = indexer_source_layers(indexer_types)[L]
 
+    from atomrl.lumen.ops.glm53.cp import cp_local_positions, gather_seq_natural
+
+    cp_group = dist.group.WORLD if args.cp > 1 else None
+    if args.cp > 1:
+        assert S % (2 * args.cp) == 0, "S must be divisible by 2*cp"
+        pos_l = cp_local_positions(S // args.cp, args.cp, cp_rank, args.cp_layout, dev)
+    else:
+        pos_l = torch.arange(S, device=dev)
+    topk_local = topk_lumen_fmt[:, pos_l]  # [B, s_local, K] natural global positions
+    x_local = sbh(x_in)[pos_l]  # [s_local, B, H]
+    dy_local = sbh(dy)[pos_l]
+    s_local = pos_l.numel()
+
     overlap = None
     if is_full:  # natural (unforced) Lumen indexer vs golden selection
         INDEX_SHARE.clear()
         with torch.no_grad():
-            layer(sbh(x_in).to(cdt), attention_mask=None)
+            layer(x_local.to(cdt), attention_mask=None)
         nat = INDEX_SHARE.get(L)
         ov = []
         for b in range(B):
-            for s in range(S):
-                ref = set(topk_lumen_fmt[b, s].tolist()) - {-1}
+            for s in range(s_local):
+                ref = set(topk_local[b, s].tolist()) - {-1}
                 if ref:
                     ov.append(len(set(nat[b, s].tolist()) & ref) / len(ref))
         overlap = sum(ov) / len(ov)
@@ -440,30 +509,47 @@ def main() -> int:
             prm.grad = None
         INDEX_SHARE.clear()
         if is_full:
-            INDEX_SHARE.force(L, topk_lumen_fmt)
+            INDEX_SHARE.force(L, topk_local)
         else:
-            INDEX_SHARE.put(src, topk_lumen_fmt)
+            INDEX_SHARE.put(src, topk_local)
         if is_moe:
             rr = layer.mlp.router.router_replay
             rr.clear_indices()
             # HF flattens tokens [b, s]; Megatron flattens [s, b]
-            routing_sb = routing_g.view(B, S, -1).transpose(0, 1).reshape(S * B, -1)
+            routing_sb = (
+                routing_g.view(B, S, -1)[:, pos_l]
+                .transpose(0, 1)
+                .reshape(s_local * B, -1)
+            )
             rr.set_target_indices(routing_sb.long())
             rr.set_router_replay_action(RouterReplayAction.REPLAY_FORWARD)
-        xl = sbh(x_in).to(cdt).requires_grad_()
+        # fresh leaf every repeat (``.to(fp32)`` of an fp32 tensor is not a copy, so a
+        # shared leaf would accumulate .grad across repeats)
+        xl = x_local.to(cdt).detach().clone().requires_grad_()
         yl = layer(xl, attention_mask=None)[0]
-        yl.backward(sbh(dy).to(cdt))
+        yl.backward(dy_local.to(cdt))
         if args.mutate == "grad_kv_up":  # backward-only bug: wrong dW for kv_b_proj
             att.linear_kv_up_proj.weight.grad.mul_(0.97)
         elif args.mutate == "grad_router" and is_moe:
             layer.mlp.router.weight.grad.mul_(0.97)
+        if args.cp > 1:
+            # no-token experts of THIS shard have grad=None (zero); fill them so the CP
+            # all-reduce is collective-consistent, then sum the shards' grads in fp32
+            for n, p in params.items():
+                if p.grad is None and ".indexer." not in n:
+                    p.grad = torch.zeros_like(p)
+            for n, p in params.items():
+                if p.grad is not None:
+                    gsum = p.grad.float()
+                    dist.all_reduce(gsum, group=cp_group)
+                    p.grad = gsum.to(p.dtype)
         grads_l = {n: p.grad for n, p in params.items() if p.grad is not None}
         no_grad = [n for n, p in params.items() if p.grad is None]
         # Frozen indexer: no grad by design.  Experts that received no token get
         # grad=None from the grouped GEMM (== zero); the golden grad must then be
         # exactly zero, otherwise this is a real mismatch.
         unrouted = [n for n in no_grad if ".indexer." not in n]
-        for n in unrouted:
+        for n in unrouted:  # (cp>1: filled above, so empty)
             assert ".experts." in n, f"unexpected param without grad: {n}"
             zeros = torch.zeros_like(params[n])
             for rn in megatron_to_raw({n: zeros}):
@@ -471,10 +557,14 @@ def main() -> int:
                     grads_g[rn].abs().max().item() == 0.0
                 ), f"{n}: golden grad nonzero, Lumen None"
             grads_l[n] = zeros
+        y_full, dx_full = yl.detach(), xl.grad
+        if args.cp > 1:
+            y_full = gather_seq_natural(y_full, 0, cp_group, args.cp_layout)
+            dx_full = gather_seq_natural(dx_full, 0, cp_group, args.cp_layout)
         record(
             "lumen",
-            yl.detach().transpose(0, 1),
-            xl.grad.transpose(0, 1),
+            y_full.transpose(0, 1),
+            dx_full.transpose(0, 1),
             megatron_to_raw(grads_l),
         )
         return len(unrouted) // 2
@@ -584,7 +674,8 @@ def main() -> int:
         "all_runs": results,
         "seconds": time.time() - t_start,
     }
-    if args.out:
+    report["cp"], report["cp_layout"] = args.cp, args.cp_layout
+    if args.out and cp_rank == 0:
         with open(args.out, "w") as f:
             json.dump(report, f, indent=1)
 
