@@ -21,6 +21,11 @@ def install_moe_fused_router() -> None:
         logger.debug("Megatron-Core moe_utils not found, skipping MoE router patch")
         return
 
+    # Some Megatron forks bind te_general_gemm only when TE imports, yet
+    # RouterGatingLinearFunction reads it unconditionally; None selects torch.mm.
+    if not hasattr(moe_utils, "te_general_gemm"):
+        moe_utils.te_general_gemm = None
+
     if getattr(moe_utils, "_lumen_fused_router_patched", False):
         return
 

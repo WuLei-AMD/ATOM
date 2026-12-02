@@ -142,18 +142,25 @@ class LumenGroupedLinear(nn.Module):
     def forward(self, x: torch.Tensor, m_splits, m_splits_gpu=None):
         outputs = []
         offset = 0
+        use_quantized = (
+            self.scaling_type != "none" or self.delay_wgrad or self.use_gemm_bf16
+        )
         for i in range(self.num_gemms):
             count = (
                 int(m_splits[i]) if not isinstance(m_splits[i], int) else m_splits[i]
             )
-            if count == 0:
+            # Empty experts still go through F.linear so every EP rank builds the
+            # same autograd graph: a rank-dependent graph reorders the dispatcher's
+            # all-to-all backward across ranks and deadlocks, and skipped weights
+            # never receive the grad that --overlap-grad-reduce waits for.
+            if count == 0 and use_quantized:
                 continue
             xi = x[offset : offset + count]
             bias_i = None
             if self.use_bias and not self.skip_bias_add:
                 bias_i = getattr(self, f"bias{i}")
             weight = getattr(self, f"weight{i}")
-            if self.scaling_type != "none" or self.delay_wgrad or self.use_gemm_bf16:
+            if use_quantized:
                 from atomrl.lumen.ops.quantize.linear import quantized_linear
 
                 yi = quantized_linear(
