@@ -13,13 +13,12 @@ Contract (single shared latent "KV head", no attention sink)::
 
 Backends
 --------
-``triton``  AITER ``sparse_mla_dsv4_train`` (fwd + bwd).  The kernel pads D to
-            the next power of two (1024 for D=576) and exceeds LDS with the
-            default tile config, so a small ``BLOCK_H/BLOCK_K`` config is
-            forced for D > 512.  Output rows are 576 wide; the trailing 64
-            columns are discarded and receive zero gradient, which is exact
-            for this contract.  Correct but slow -- the dedicated 576/512
-            backward kernel is milestone M2.
+``triton``  Dedicated 576/512 Triton fwd + bwd (``sparse_mla_triton``, M2).
+            No D padding, fp32 in-kernel delta, deterministic chunked dKV
+            gather instead of the N*K*D intermediate.  Default.
+``aiter``   AITER ``sparse_mla_dsv4_train`` (fwd + bwd), kept for A/B only.
+            It pads D to 1024, needs a forced small tile config, and its
+            backward materialises ``[N, K, 576]`` fp32.
 ``torch``   Chunked fp32 reference with autograd, for parity tests.
 """
 
@@ -148,8 +147,14 @@ def _sparse_mla_torch(q, kv, idx, scale, chunk: int = 128):
 
 def sparse_mla_576_512(q, kv, idx, scale: float, backend: str = "triton"):
     assert q.shape[-1] == D_QK and kv.shape[-1] == D_QK, (q.shape, kv.shape)
-    idx = idx.to(torch.int32).contiguous()
     if backend == "triton":
+        from atomrl.lumen.kernels.glm53.sparse_mla_triton import (
+            sparse_mla_576_512_triton,
+        )
+
+        return sparse_mla_576_512_triton(q.contiguous(), kv.contiguous(), idx, scale)
+    idx = idx.to(torch.int32).contiguous()
+    if backend == "aiter":
         return _SparseMLA576Triton.apply(q.contiguous(), kv.contiguous(), idx, scale)
     if backend == "torch":
         return _sparse_mla_torch(q, kv, idx, scale)
