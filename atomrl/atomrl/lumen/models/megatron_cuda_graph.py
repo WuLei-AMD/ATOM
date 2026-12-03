@@ -31,6 +31,7 @@ layernorm and the attention residual add. Lumen fuses the input layernorm into
 
 from __future__ import annotations
 
+import gc
 import inspect
 import weakref
 
@@ -193,6 +194,154 @@ def _group_mempools_at_capture(manager) -> None:
     _CudagraphGlobalRecord.create_cudagraphs = classmethod(create_cudagraphs)
 
 
+def _collect_garbage_once_at_capture() -> None:
+    """Run one ``gc.collect()`` after capture instead of one per attention graph.
+
+    Megatron collects garbage after the forward capture of the last layer and the
+    backward capture of the first layer. It locates those layers only for
+    ``TransformerLayer`` runners, so every attention runner counts as both first
+    and last and each capture pays a full collection (about 45 s for 144 graphs
+    on Qwen3-30B-A3B). The flags also make replay clone the graph outputs and
+    input grads, which attention graphs need, so they are only cleared while
+    capturing.
+    """
+    from megatron.core.transformer.cuda_graphs import _CudagraphGlobalRecord
+
+    if getattr(_CudagraphGlobalRecord, "_lumen_collects_once", False):
+        return
+    original = _CudagraphGlobalRecord.create_cudagraphs.__func__
+
+    def create_cudagraphs(cls):
+        runners = {}
+        if not cls.cudagraph_created:
+            for record in cls.cudagraph_record:
+                runner = record[0]
+                if hasattr(runner.base_module, "_cuda_graph_layer_ref"):
+                    runners[id(runner)] = runner
+        flags = [(r, r.is_first_layer, r.is_last_layer) for r in runners.values()]
+        for runner, _, _ in flags:
+            runner.is_first_layer = runner.is_last_layer = False
+        try:
+            original(cls)
+        finally:
+            for runner, first, last in flags:
+                runner.is_first_layer, runner.is_last_layer = first, last
+        if flags:
+            gc.collect()
+
+    _CudagraphGlobalRecord.create_cudagraphs = classmethod(create_cudagraphs)
+    _CudagraphGlobalRecord._lumen_collects_once = True
+
+
+def _ep_overlap_layer_order(num_layers: int, num_microbatches: int) -> list[int]:
+    """TE ``_order`` for combined 1F1B with one layer per chunk (PP=1).
+
+    Combined 1F1B runs microbatch 0 forward alone, then pairs layer k's forward
+    of microbatch i+1 with layer N-1-k's backward of microbatch i (forward
+    first), then the last backward alone.
+    """
+    order = list(range(1, num_layers + 1))
+    for _ in range(num_microbatches - 1):
+        for k in range(num_layers):
+            order += [k + 1, -(num_layers - k)]
+    order += [-(num_layers - k) for k in range(num_layers)]
+    return order
+
+
+def enable_te_attention_graphs_with_ep_overlap() -> None:
+    """TE attention graphs under ``--overlap-moe-expert-parallel-comm`` (Megatron-LM 0.15).
+
+    Megatron-LM 0.15 captures TE graphs in the plain 1F1B order and replays
+    them only from ``TransformerLayer.__call__``. Combined 1F1B calls
+    ``_forward_attention`` directly and interleaves layers of two microbatches,
+    so the graphs are never replayed, and their shared memory pool would not be
+    safe if they were. This captures one graph per (layer, microbatch) in the
+    combined 1F1B layer order and replays them from ``_forward_attention``.
+    Megatron Core 0.17 does the same natively.
+    """
+    try:
+        from megatron.core.transformer import cuda_graphs as cg
+    except ImportError:
+        return
+    if not getattr(cg, "HAVE_TE_GRAPHS", False) or hasattr(
+        cg, "get_overlap_moe_expert_parallel_comm_order"
+    ):
+        return
+    helper_cls = cg.TECudaGraphHelper
+    if getattr(helper_cls, "_lumen_ep_overlap_graphs", False):
+        return
+
+    from megatron.core.transformer.module import GraphableMegatronModule
+    from megatron.core.transformer.transformer_layer import TransformerLayer
+
+    orig_create = helper_cls.create_cudagraphs
+
+    def create_cudagraphs(self):
+        if not getattr(self.config, "overlap_moe_expert_parallel_comm", False):
+            return orig_create(self)
+        from megatron.core.num_microbatches_calculator import get_num_microbatches
+        from megatron.core.transformer.identity_op import IdentityOp
+        from megatron.training import print_rank_0
+
+        assert len(self.callables_per_chunk) == 1, "EP-overlap TE graphs support PP=1 only"
+        chunk = self.chunks_with_decoder[0]
+        layers = self.flattened_callables
+        num_layers, num_mb = len(layers), get_num_microbatches()
+
+        rotary = None
+        sample_args, sample_kwargs = [], []
+        for layer in layers:
+            for _ in range(num_mb):
+                static = layer.get_layer_static_inputs(self.seq_length, self.micro_batch_size)
+                hidden = static.pop("hidden_states")
+                sample_args.append((hidden,))
+                if getattr(chunk, "position_embedding_type", None) == "rope" and not isinstance(
+                    layer.self_attention, IdentityOp
+                ):
+                    if rotary is None:
+                        seq_len = chunk.rotary_pos_emb.get_rotary_seq_len(
+                            None, chunk.decoder, hidden, self.config, None
+                        )
+                        rotary = chunk.rotary_pos_emb(seq_len)
+                    static["rotary_pos_emb"] = rotary
+                sample_kwargs.append(static)
+
+        start = self._start_capturing()
+        graphs = cg.make_graphed_callables(
+            tuple(layers),
+            sample_args,
+            num_warmup_iters=3,
+            allow_unused_input=True,
+            sample_kwargs=sample_kwargs,
+            fp8_enabled=False,
+            _order=_ep_overlap_layer_order(num_layers, num_mb),
+            _num_layers_per_chunk=[1] * num_layers,
+            _reuse_graph_input_output_buffers=True,
+        )
+        for k, layer in enumerate(layers):
+            layer.cuda_graphs = [graphs[k * num_mb + j] for j in range(num_mb)]
+        self._finish_capturing(start)
+        print_rank_0(
+            f"CUDA graph (transformer_engine, attn scope, EP overlap): "
+            f"{num_layers} layers x {num_mb} microbatches captured"
+        )
+
+    orig_forward_attention = TransformerLayer._forward_attention
+
+    def _forward_attention(self, *args, **kwargs):
+        if not (self.training and getattr(self, "cuda_graphs", None)) or cg.is_graph_capturing():
+            return orig_forward_attention(self, *args, **kwargs)
+        for key in ("rotary_pos_cos", "rotary_pos_sin", "packed_seq_params",
+                    "sequence_len_offset", "inference_context"):
+            assert kwargs.pop(key, None) is None, f"TE attention graph cannot take {key}"
+        out = GraphableMegatronModule._te_cuda_graph_replay(self, *args, **kwargs)
+        return out[0], (out[1] if len(out) > 1 else None)
+
+    helper_cls.create_cudagraphs = create_cudagraphs
+    TransformerLayer._forward_attention = _forward_attention
+    helper_cls._lumen_ep_overlap_graphs = True
+
+
 def enable_attention_cuda_graphs(model, config) -> int:
     """Turn Megatron's local CUDA graphs into attention-only graphs.
 
@@ -208,6 +357,7 @@ def enable_attention_cuda_graphs(model, config) -> int:
             del layer.cudagraph_manager
 
     _keep_graph_buffers_private()
+    _collect_garbage_once_at_capture()
     ep_overlap = getattr(config, "overlap_moe_expert_parallel_comm", False)
 
     graphed = 0

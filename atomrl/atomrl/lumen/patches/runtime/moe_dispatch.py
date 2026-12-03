@@ -5,7 +5,8 @@
 """IMPORT-phase patches for the Megatron alltoall MoE dispatcher and router.
 
 * ``moe_permute_fusion``: back ``--moe-permute-fusion`` with
-  :mod:`atomrl.lumen.ops.moe.megatron_permute` when TE is absent.
+  :mod:`atomrl.lumen.ops.moe.megatron_permute` when TE is absent, or over
+  TE's ops with ``LUMEN_MOE_PERMUTE_OVER_TE=1``.
 * ``moe_async_split_metadata`` (``LUMEN_MOE_ASYNC_SPLITS=1``): compute EP
   split metadata on the D2H side stream so it overlaps permute 1.
 * ``moe_device_alltoall`` (``LUMEN_MOE_DEVICE_A2A=1``): keep split tensors on
@@ -43,7 +44,11 @@ def install_moe_permute_fusion() -> None:
         return
     if getattr(moe_utils, "_lumen_permute_fusion_patched", False):
         return
-    if getattr(moe_utils, "HAVE_TE", False) and moe_utils.fused_permute is not None:
+    if (
+        getattr(moe_utils, "HAVE_TE", False)
+        and moe_utils.fused_permute is not None
+        and not _env_on("LUMEN_MOE_PERMUTE_OVER_TE")
+    ):
         return
 
     from atomrl.lumen.ops.moe import megatron_permute as mp
