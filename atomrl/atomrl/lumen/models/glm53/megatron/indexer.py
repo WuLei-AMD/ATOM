@@ -25,10 +25,13 @@ from torch import nn
 
 from atomrl.lumen.models.dsv4.megatron.layers import LumenDuplicatedLinear
 from atomrl.lumen.ops.glm53.cp import cp_local_positions, gather_seq_natural
+from atomrl.lumen.ops.glm53.dsa_topk import (
+    aiter_mqa_topk,
+    fold_softmax_scale,
+    indexer_topk,
+    validate_backend,
+)
 from atomrl.lumen.ops.glm53.rope import apply_interleaved_rope, interleaved_rope_cos_sin
-
-# fp32 elements allowed for one [chunk, H, T] score tile.
-_SCORE_TILE_ELEMS = 1 << 29
 
 
 class _BiasLayerNorm(nn.Module):
@@ -42,50 +45,6 @@ class _BiasLayerNorm(nn.Module):
 
     def forward(self, x):
         return F.layer_norm(x, self.weight.shape, self.weight, self.bias, self.eps)
-
-
-def _dot_fp32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """``a @ b`` with fp32 output; bf16 inputs accumulate in fp32."""
-    if a.dtype == torch.float32:
-        return a @ b
-    try:
-        return torch.mm(a, b, out_dtype=torch.float32)
-    except (TypeError, RuntimeError):
-        return a.float() @ b.float()
-
-
-@torch.no_grad()
-def indexer_topk(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    w: torch.Tensor,
-    topk: int,
-    q_positions: torch.Tensor,
-    k_positions: torch.Tensor,
-    softmax_scale: float,
-) -> torch.Tensor:
-    """Chunked top-k of the lightning-indexer score.
-
-    q ``[S, H, D]``, k ``[T, D]``, w ``[S, H]`` (fp32, already ``H**-0.5``-scaled).
-    Returns ``[S, min(topk, T)]`` int32 absolute key rows, ``-1`` where masked.
-    """
-    s, h, d = q.shape
-    t = k.shape[0]
-    kk = min(topk, t)
-    out = torch.empty(s, kk, dtype=torch.int32, device=q.device)
-    chunk = max(16, min(s, _SCORE_TILE_ELEMS // (h * t)))
-    k_t = k.t().contiguous()
-    for s0 in range(0, s, chunk):
-        s1 = min(s0 + chunk, s)
-        c = s1 - s0
-        dot = _dot_fp32(q[s0:s1].reshape(c * h, d), k_t)  # [c*H, T] fp32
-        dot = F.relu_(dot.mul_(softmax_scale)).view(c, h, t)
-        scores = torch.bmm(w[s0:s1].unsqueeze(1), dot).squeeze(1)  # [c, T]
-        causal = k_positions[None, :] > q_positions[s0:s1, None]
-        scores.masked_fill_(causal, float("-inf"))
-        val, idx = scores.topk(kk, dim=-1)
-        out[s0:s1] = idx.to(torch.int32).masked_fill_(val == float("-inf"), -1)
-    return out
 
 
 class GlmDSAIndexer(MegatronModule):
@@ -104,6 +63,11 @@ class GlmDSAIndexer(MegatronModule):
         self.rope_dim = config.qk_pos_emb_head_dim
         self.rope_theta = config.rotary_base
         self.softmax_scale = self.head_dim**-0.5
+        # "torch": chunked reference (default until the aiter path is validated on GPU)
+        # "aiter": fused mqa_topk_bf16; raises if unavailable, never falls back silently
+        self.topk_backend = validate_backend(
+            getattr(config, "glm53_indexer_topk_backend", "torch")
+        )
 
         def lin(i, o):
             return LumenDuplicatedLinear(
@@ -157,6 +121,22 @@ class GlmDSAIndexer(MegatronModule):
             k_positions = torch.arange(s * cp, device=x.device)
         else:
             k_positions = positions
+
+        if self.topk_backend == "aiter":
+            w_eff = fold_softmax_scale(w, self.head_dim)
+            return torch.stack(
+                [
+                    aiter_mqa_topk(
+                        q[:, i].contiguous(),
+                        k[:, i].contiguous(),
+                        w_eff[:, i],
+                        self.topk,
+                        positions,
+                    )
+                    for i in range(b)
+                ],
+                dim=0,
+            )
 
         out = []
         for i in range(b):
