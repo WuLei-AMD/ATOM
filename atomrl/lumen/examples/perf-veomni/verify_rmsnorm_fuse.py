@@ -22,6 +22,7 @@ Expected on MI350X: image-branch forward 8 kernels -> 1, ~91 -> ~22 us; SNR
     HIP_VISIBLE_DEVICES=0 CUDA_VISIBLE_DEVICES=0 python verify_rmsnorm_fuse.py
 """
 
+import importlib
 import os
 import sys
 
@@ -126,7 +127,8 @@ def main():
         "\n=== 4. DTensor weight: the patch must hand it to diffusers, not compile it ==="
     )
     import torch.distributed as dist
-    from atomrl.lumen.ops.normalization import rmsnorm as mod
+    # The package re-exports the function rmsnorm; import the module itself.
+    mod = importlib.import_module("atomrl.lumen.ops.normalization.rmsnorm")
     from diffusers.models.normalization import RMSNorm
     from torch.distributed.tensor import Replicate, distribute_tensor, init_device_mesh
 

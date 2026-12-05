@@ -357,7 +357,10 @@ def _report_backends():
 
         _rank0(f"sdpa routing: {sdpa.stats()}")
     if "rmsnorm_fuse" in _PATCH:
-        from atomrl.lumen.ops.normalization import rmsnorm
+        # The package re-exports the function rmsnorm; import the module itself.
+        import importlib
+
+        rmsnorm = importlib.import_module("atomrl.lumen.ops.normalization.rmsnorm")
 
         _rank0(f"rmsnorm_fuse calls: {rmsnorm.diffusers_rmsnorm_stats()}")
 

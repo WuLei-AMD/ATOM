@@ -7,6 +7,7 @@
 HIP_VISIBLE_DEVICES=0 CUDA_VISIBLE_DEVICES=0 python -m pytest -q test_patches.py
 """
 
+import importlib
 import os
 import sys
 import types
@@ -96,7 +97,8 @@ def test_triton_forward_routes_dit_attention_only():
 def test_rmsnorm_fuses_long_weighted_inputs_only():
     norm_mod = pytest.importorskip("diffusers.models.normalization")
     from atomrl.lumen.config import LumenConfig
-    from atomrl.lumen.ops.normalization import rmsnorm
+    # normalization/__init__ re-exports the function rmsnorm, which shadows the submodule
+    rmsnorm = importlib.import_module("atomrl.lumen.ops.normalization.rmsnorm")
 
     norm = norm_mod.RMSNorm(128, eps=1e-6).cuda().to(torch.bfloat16)
     long_x = torch.randn(1, 2048, 24, 128, device="cuda", dtype=torch.bfloat16)
